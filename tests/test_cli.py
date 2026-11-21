@@ -319,6 +319,16 @@ class CliTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(_telethon_available(), "telethon is not installed")
+    def test_qr_client_keeps_update_delivery(self):
+        with patch.dict(os.environ, {"TELEGRAM_PROXY_URL": ""}, clear=False):
+            with patch("telethon.TelegramClient") as client_cls:
+                from vacancy_digest.telegram_io import build_client
+
+                build_client("anon", 123, "hash", 60, receive_updates=True)
+        self.assertTrue(client_cls.call_args.kwargs["receive_updates"])
+        self.assertEqual(client_cls.call_args.kwargs["system_version"], "4.16.30-vxCUSTOM")
+
+    @unittest.skipUnless(_telethon_available(), "telethon is not installed")
     def test_build_client_passes_socks5_proxy_with_remote_dns(self):
         with patch.dict(
             os.environ,

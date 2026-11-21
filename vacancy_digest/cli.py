@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,11 +23,14 @@ from vacancy_digest.errors import (
 )
 from vacancy_digest.filters import compile_filters
 from vacancy_digest.pipeline import run_cycle, summary_line
+from vacancy_digest.qr_login import make_sigint_handler
+from vacancy_digest.session_lock import SessionLock
 from vacancy_digest.state import StateStore
 from vacancy_digest.telegram_io import (
     build_client,
     ensure_connected_authorized,
     interactive_login,
+    interactive_qr_login,
     read_new_messages,
     resolve_chat,
 )
@@ -45,6 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
     login = sub.add_parser("login", help="интерактивный вход в свой аккаунт")
     _add_session(login)
     _add_flood(login)
+    login.add_argument("--qr", action="store_true", help="вход по QR вместо телефона и кода")
+    login.add_argument("--qr-timeout", dest="qr_timeout", type=int, default=180)
     login.set_defaults(handler=_cmd_login)
 
     check = sub.add_parser("check", help="проверить сессию и чат, не спрашивая телефон")
@@ -119,8 +126,29 @@ def _cmd_login(args, *, stdin_isatty: bool, stdout_isatty: bool) -> int:
         )
     load_api_credentials()
     settings = resolve_settings(args)
-    asyncio.run(interactive_login(settings.session, settings.flood_wait_max_seconds))
-    return 0
+    with SessionLock(settings.session):
+        if getattr(args, "qr", False):
+            timeout = getattr(args, "qr_timeout", 180)
+            if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout < 30 or timeout > 600:
+                raise ConfigError("--qr-timeout должен быть от 30 до 600 секунд")
+            return _run_login(
+                interactive_qr_login(settings.session, settings.flood_wait_max_seconds, timeout)
+            )
+        return _run_login(interactive_login(settings.session, settings.flood_wait_max_seconds))
+
+
+def _run_login(coro) -> int:
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, make_sigint_handler(os._exit))
+    try:
+        try:
+            asyncio.run(coro)
+        except KeyboardInterrupt:
+            print("Вход прерван.", file=sys.stderr)
+            return 130
+        return 0
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _cmd_check(args, **_ignored) -> int:

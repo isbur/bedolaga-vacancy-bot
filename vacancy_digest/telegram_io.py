@@ -19,8 +19,19 @@ from vacancy_digest.proxy import proxy_from_env
 SYSTEM_VERSION = "4.16.30-vxCUSTOM"
 
 
-def build_client(session: str, api_id: int, api_hash: str, flood_wait_max_seconds: int):
-    """Construct the user-requested client. Does not connect and does not log in."""
+def build_client(
+    session: str,
+    api_id: int,
+    api_hash: str,
+    flood_wait_max_seconds: int,
+    *,
+    receive_updates: bool = False,
+):
+    """Construct the user-requested client. Does not connect and does not log in.
+
+    One-shot reads keep updates off. QR login passes receive_updates=True,
+    which is Telethon's own default, because the scan arrives as an update.
+    """
 
     proxy = proxy_from_env()
     logging.getLogger("telethon").setLevel(logging.WARNING)
@@ -29,7 +40,7 @@ def build_client(session: str, api_id: int, api_hash: str, flood_wait_max_second
     kwargs = {
         "system_version": SYSTEM_VERSION,
         "flood_sleep_threshold": flood_wait_max_seconds,
-        "receive_updates": False,
+        "receive_updates": receive_updates,
     }
     if proxy is not None:
         kwargs["proxy"] = proxy
@@ -56,6 +67,65 @@ async def interactive_login(session: str, flood_wait_max_seconds: int) -> None:
             "Сессия не авторизована. Интерактивный вход: python -m vacancy_digest login"
         )
     print(f"Авторизация сохранена. user_id={user_id}", file=sys.stderr)
+
+
+async def interactive_qr_login(session: str, flood_wait_max_seconds: int, total_seconds: float) -> None:
+    """QR login: connect, qr_login, wait, recreate on expiry, then 2FA if needed."""
+
+    import getpass
+    import os
+
+    from vacancy_digest.qr_login import clear_qr, drive_qr_login, login_via_qr, render_qr, silence_login_url_logs
+
+    silence_login_url_logs()
+    api_id = int(os.environ["API_ID"])
+    api_hash = os.environ["API_HASH"]
+    client = build_client(
+        session,
+        api_id,
+        api_hash,
+        flood_wait_max_seconds,
+        receive_updates=True,
+    )
+    from telethon.errors import FloodWaitError, PasswordHashInvalidError, SessionPasswordNeededError
+
+    async def sign_in(password: str) -> None:
+        await client.sign_in(password=password)
+
+    async def drive(qr) -> None:
+        await drive_qr_login(
+            qr,
+            display=lambda url: render_qr(url, sys.stdout),
+            sign_in=sign_in,
+            read_password=lambda: getpass.getpass("Пароль двухэтапной проверки Telegram: "),
+            password_error=SessionPasswordNeededError,
+            invalid_password_error=PasswordHashInvalidError,
+            total_seconds=total_seconds,
+            clear=lambda: clear_qr(sys.stdout),
+        )
+
+    try:
+        me = await login_via_qr(client, drive=drive, disconnect=lambda: _disconnect(client))
+    except FloodWaitError as exc:
+        raise FloodWaitExceeded(int(exc.seconds), datetime.now(timezone.utc)) from None
+    _report_user(me)
+
+
+def _report_user(me) -> None:
+    user_id = getattr(me, "id", None)
+    if not isinstance(user_id, int):
+        raise NotAuthorized(
+            "Сессия не авторизована. Интерактивный вход: python -m vacancy_digest login --qr"
+        )
+    print(f"Авторизация сохранена. user_id={user_id}", file=sys.stderr)
+
+
+async def _disconnect(client) -> None:
+    try:
+        if client.is_connected():
+            await client.disconnect()
+    except Exception:
+        return
 
 
 async def ensure_connected_authorized(client) -> None:

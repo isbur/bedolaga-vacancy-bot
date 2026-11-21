@@ -17,6 +17,15 @@ class TerminalRequired(Exception):
     """Interactive login was invoked without a terminal."""
 
 
+class QrExpired(ConfigError):
+    """The QR login window ended before Telegram accepted the scan."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Время входа по QR истекло. Запустите login --qr ещё раз. Файл сессии не удалён."
+        )
+
+
 class ChatNotFound(Exception):
     """The chat is not available in this account's existing dialogs."""
 
