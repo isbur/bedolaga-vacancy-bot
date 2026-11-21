@@ -1,3 +1,4 @@
 telethon==1.46.0
 python-socks>=2.4.3
 PySocks>=1.7.1
+tzdata>=2024.1

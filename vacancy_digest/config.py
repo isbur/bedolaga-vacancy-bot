@@ -113,14 +113,12 @@ def resolve_settings(args: object, env: Mapping[str, str] | None = None) -> Sett
         minimum=1,
         maximum=24 * 366,
     )
-    timezone_name = _as_str(
-        _pick(getattr(args, "timezone", None), file_data, "timezone", DEFAULT_TIMEZONE),
-        "timezone",
+    timezone_name = require_timezone(
+        _as_str(
+            _pick(getattr(args, "timezone", None), file_data, "timezone", DEFAULT_TIMEZONE),
+            "timezone",
+        )
     )
-    try:
-        ZoneInfo(timezone_name)
-    except ZoneInfoNotFoundError:
-        raise ConfigError(f"Неизвестный часовой пояс: {timezone_name}") from None
 
     session = _as_str(_resolve_session(args, file_data, source), "session")
     state_path = Path(
@@ -207,6 +205,32 @@ def _resolve_session(args: object, file_data: dict, source: Mapping[str, str]) -
     if file_data.get("session"):
         return file_data["session"]
     return DEFAULT_SESSION
+
+
+def require_timezone(name: str) -> str:
+    """Accept an IANA name. A missing tz database is not reported as an unknown name."""
+
+    if _zone_exists(name):
+        return name
+    if not _zone_exists("UTC"):
+        raise ConfigError(
+            "База часовых поясов IANA недоступна, поэтому даже UTC не открывается. "
+            "На Windows её нет в стандартной поставке Python. "
+            "Установите пакет tzdata в это же окружение: pip install tzdata. "
+            "После установки доступны UTC и Europe/Moscow."
+        )
+    raise ConfigError(
+        f"Неизвестный часовой пояс: {name}. "
+        "Нужно имя из базы IANA, например UTC или Europe/Moscow."
+    )
+
+
+def _zone_exists(name: str) -> bool:
+    try:
+        ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        return False
+    return True
 
 
 def _pick(cli_value: object, file_data: dict, key: str, default: object) -> object:

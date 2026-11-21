@@ -12,6 +12,7 @@
 - Python 3.11+
 - Свои `API_ID` и `API_HASH` с https://my.telegram.org
 - Аккаунт, который уже состоит в чате
+- Пакет `tzdata` из `requirements.txt`. На Windows в Python нет базы IANA, и без этого пакета даже пояс `UTC` не открывается. `pip install -r requirements.txt` ставит его в то же окружение, что и Telethon.
 
 Секреты задаются только переменными окружения. В конфиг и в командную строку их класть не нужно.
 
@@ -168,7 +169,7 @@ Docker, Kubernetes, CI, Ansible, Terraform, Prometheus сами по себе п
 | 3 | FloodWait дольше лимита. Checkpoint не сдвинут |
 | 4 | Чата нет среди диалогов аккаунта |
 
-Короткий FloodWait, не длиннее `--flood-wait-max`, Telethon пережидает сам. Даты в JSON — ISO 8601 со смещением. По умолчанию пояс UTC.
+Короткий FloodWait, не длиннее `--flood-wait-max`, Telethon пережидает сам. Даты в JSON — ISO 8601 со смещением. По умолчанию пояс `UTC`, для Москвы `--timezone Europe/Moscow`. Оба имени берутся из базы IANA. Если базы нет, команда просит установить `tzdata` и не называет `UTC` неизвестным поясом. Несуществующее имя, например `Mars/Phobos`, по-прежнему отклоняется как неизвестный пояс.
 
 ## Ограничения
 
