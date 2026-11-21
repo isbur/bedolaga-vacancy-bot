@@ -1,0 +1,14 @@
+{
+  "chat_id": -1002941121338,
+  "lookback_hours": 24,
+  "timezone": "UTC",
+  "session": "anon",
+  "state_path": "state.sqlite",
+  "output_path": "digest.json",
+  "max_messages": 2000,
+  "flood_wait_max_seconds": 60,
+  "hashtags": ["вакансия"],
+  "role_patterns": null,
+  "extra_role_patterns": [],
+  "exclude_patterns": []
+}
