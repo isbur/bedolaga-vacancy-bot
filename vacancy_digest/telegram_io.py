@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from vacancy_digest.errors import ChatNotFound, FloodWaitExceeded, NotAuthorized
 from vacancy_digest.models import IncomingMessage, ensure_aware, topic_id_from_reply
 from vacancy_digest.pipeline import history_request_kwargs
+from vacancy_digest.proxy import proxy_from_env
 
 SYSTEM_VERSION = "4.16.30-vxCUSTOM"
 
@@ -21,17 +22,18 @@ SYSTEM_VERSION = "4.16.30-vxCUSTOM"
 def build_client(session: str, api_id: int, api_hash: str, flood_wait_max_seconds: int):
     """Construct the user-requested client. Does not connect and does not log in."""
 
+    proxy = proxy_from_env()
     logging.getLogger("telethon").setLevel(logging.WARNING)
     from telethon import TelegramClient
 
-    return TelegramClient(
-        session,
-        api_id,
-        api_hash,
-        system_version=SYSTEM_VERSION,
-        flood_sleep_threshold=flood_wait_max_seconds,
-        receive_updates=False,
-    )
+    kwargs = {
+        "system_version": SYSTEM_VERSION,
+        "flood_sleep_threshold": flood_wait_max_seconds,
+        "receive_updates": False,
+    }
+    if proxy is not None:
+        kwargs["proxy"] = proxy
+    return TelegramClient(session, api_id, api_hash, **kwargs)
 
 
 async def interactive_login(session: str, flood_wait_max_seconds: int) -> None:

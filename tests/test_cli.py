@@ -304,10 +304,11 @@ class CliTests(unittest.TestCase):
 
     @unittest.skipUnless(_telethon_available(), "telethon is not installed")
     def test_build_client_uses_the_requested_constructor(self):
-        with patch("telethon.TelegramClient") as client_cls:
-            from vacancy_digest.telegram_io import build_client
+        with patch.dict(os.environ, {"TELEGRAM_PROXY_URL": ""}, clear=False):
+            with patch("telethon.TelegramClient") as client_cls:
+                from vacancy_digest.telegram_io import build_client
 
-            build_client("anon", 123, "hash", 60)
+                build_client("anon", 123, "hash", 60)
         client_cls.assert_called_once_with(
             "anon",
             123,
@@ -316,6 +317,28 @@ class CliTests(unittest.TestCase):
             flood_sleep_threshold=60,
             receive_updates=False,
         )
+
+    @unittest.skipUnless(_telethon_available(), "telethon is not installed")
+    def test_build_client_passes_socks5_proxy_with_remote_dns(self):
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_PROXY_URL": "socks5://user:s3cret@127.0.0.1:10818"},
+            clear=False,
+        ):
+            with patch("telethon.TelegramClient") as client_cls:
+                from vacancy_digest.telegram_io import build_client
+
+                build_client("anon", 123, "hash", 60)
+        client_cls.assert_called_once_with(
+            "anon",
+            123,
+            "hash",
+            system_version="4.16.30-vxCUSTOM",
+            flood_sleep_threshold=60,
+            receive_updates=False,
+            proxy=("socks5", "127.0.0.1", 10818, True, "user", "s3cret"),
+        )
+        self.assertNotIn("socks5://", repr(client_cls.call_args))
 
     @unittest.skipUnless(_telethon_available(), "telethon is not installed")
     def test_resolve_falls_back_to_get_dialogs_without_joining(self):
