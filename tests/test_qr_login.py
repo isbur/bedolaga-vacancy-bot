@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from vacancy_digest.cli import main
+from vacancy_digest.cli import format_unexpected_error, main
 from vacancy_digest.errors import ConfigError, QrExpired, StateError
 from vacancy_digest.qr_login import (
     QR_INSTRUCTIONS,
@@ -290,6 +290,83 @@ class QrLoginTests(unittest.TestCase):
 
     def _forbid(self, *args, **kwargs):
         raise AssertionError("login started")
+
+    def test_real_telethon_success_response_is_not_a_new_qr(self):
+        try:
+            from types import SimpleNamespace
+
+            from telethon.tl.custom.qrlogin import QRLogin
+            from telethon.tl.types import User
+            from telethon.tl.types.auth import Authorization, LoginToken, LoginTokenMigrateTo, LoginTokenSuccess
+        except ImportError:
+            self.skipTest("telethon is not installed")
+
+        client = SimpleNamespace(api_id=1, api_hash="x")
+        accepted = QRLogin(client, [])
+        accepted._resp = LoginTokenSuccess(Authorization(User(id=42, bot=False, access_hash=1)))
+        shown = []
+        result = asyncio.run(
+            drive_qr_login(
+                accepted,
+                display=lambda url: shown.append(url),
+                sign_in=self._unused_sign_in,
+                read_password=self._unused_password,
+                password_error=PasswordNeeded,
+                total_seconds=60,
+            )
+        )
+        self.assertEqual(result, "ok")
+        self.assertEqual(shown, [])
+
+        try:
+            accepted.url
+        except AttributeError as exc:
+            line = format_unexpected_error(exc)
+        self.assertIn("token", line)
+        self.assertIn("LoginTokenSuccess", line)
+        self.assertNotIn("tg://", line)
+        self.assertNotIn("api_hash", line)
+
+        migrate = QRLogin(client, [])
+        migrate._resp = LoginTokenMigrateTo(dc_id=2, token=b"\x01\x02")
+        migrate_shown = []
+
+        async def wait(timeout):
+            migrate_shown.append(("wait", timeout > 0))
+
+        migrate.wait = wait
+        asyncio.run(
+            drive_qr_login(
+                migrate,
+                display=lambda url: migrate_shown.append("qr"),
+                sign_in=self._unused_sign_in,
+                read_password=self._unused_password,
+                password_error=PasswordNeeded,
+                total_seconds=60,
+            )
+        )
+        self.assertIn("qr", migrate_shown)
+
+        pending = QRLogin(client, [])
+        pending._resp = LoginToken(
+            expires=datetime.now(timezone.utc) + timedelta(seconds=20),
+            token=b"\x03",
+        )
+
+        async def pending_wait(timeout):
+            return "ok"
+
+        pending.wait = pending_wait
+        asyncio.run(
+            drive_qr_login(
+                pending,
+                display=lambda url: None,
+                sign_in=self._unused_sign_in,
+                read_password=self._unused_password,
+                password_error=PasswordNeeded,
+                total_seconds=60,
+            )
+        )
 
 
 if __name__ == "__main__":

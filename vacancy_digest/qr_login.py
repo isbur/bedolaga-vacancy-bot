@@ -142,6 +142,8 @@ async def drive_qr_login(
     password_attempts = 0
     try:
         while True:
+            if qr_response_kind(qr) == "accepted":
+                return "ok"
             if shown >= max_codes or monotonic() >= deadline:
                 raise QrExpired()
             budget = _wait_budget(qr, deadline, monotonic, clock)
@@ -149,7 +151,13 @@ async def drive_qr_login(
                 shown += 1
                 await qr.recreate()
                 continue
-            display(qr.url)
+            try:
+                login_url = qr.url
+            except AttributeError:
+                if qr_response_kind(qr) == "accepted":
+                    return "ok"
+                raise
+            display(login_url)
             shown += 1
             try:
                 await qr.wait(timeout=budget)
@@ -180,12 +188,45 @@ async def drive_qr_login(
 
 def _wait_budget(qr, deadline: float, monotonic, now) -> float:
     remaining = deadline - monotonic()
-    expires = getattr(qr, "expires", None)
-    if isinstance(expires, datetime):
-        if expires.tzinfo is None or expires.tzinfo.utcoffset(expires) is None:
-            expires = expires.replace(tzinfo=timezone.utc)
+    expires = _safe_expires(qr)
+    if expires is not None:
         remaining = min(remaining, (expires - now()).total_seconds())
     return remaining
+
+
+def qr_response_kind(qr) -> str:
+    """Classify Telethon's private login response without reading url/expires.
+
+    LoginTokenSuccess has no token or expires. Reading QRLogin.url or
+    QRLogin.expires then raises AttributeError even though Telegram has
+    already accepted the login.
+    """
+
+    response = getattr(qr, "_resp", None)
+    if response is None:
+        return "empty"
+    has_token = hasattr(response, "token")
+    has_expires = hasattr(response, "expires")
+    has_authorization = hasattr(response, "authorization")
+    if has_authorization and not has_token:
+        return "accepted"
+    if has_token and not has_expires:
+        return "migrate"
+    if has_token and has_expires:
+        return "pending"
+    return "unknown"
+
+
+def _safe_expires(qr):
+    response = getattr(qr, "_resp", None)
+    if response is None or not hasattr(response, "expires"):
+        return None
+    expires = response.expires
+    if not isinstance(expires, datetime):
+        return None
+    if expires.tzinfo is None or expires.tzinfo.utcoffset(expires) is None:
+        return expires.replace(tzinfo=timezone.utc)
+    return expires
 
 
 def _matrix(url: str) -> list[list[bool]]:

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import io
 import json
 import os
+import re
 import signal
 import sys
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -114,8 +117,49 @@ def main(
     except BrokenPipeError:
         return 1
     except Exception as exc:
-        print(f"Ошибка: {exc.__class__.__name__}", file=sys.stderr)
+        print(format_unexpected_error(exc), file=sys.stderr)
+        _maybe_trace(exc)
         return 1
+
+
+def format_unexpected_error(exc: BaseException) -> str:
+    """Name the missing attribute without the object, URL, or credentials."""
+
+    if isinstance(exc, AttributeError):
+        missing = getattr(exc, "name", None) or "?"
+        obj = getattr(exc, "obj", None)
+        owner = type(obj).__name__ if obj is not None else "?"
+        return (
+            f"Ошибка: AttributeError, нет атрибута {missing} у {owner} "
+            f"({_traceback_location(exc)}). Сессия не удалена."
+        )
+    return f"Ошибка: {type(exc).__name__}"
+
+
+def _traceback_location(exc: BaseException) -> str:
+    frame = exc.__traceback__
+    last = None
+    while frame is not None:
+        last = frame
+        frame = frame.tb_next
+    if last is None:
+        return "неизвестно"
+    code = last.tb_frame.f_code
+    return f"{Path(code.co_filename).name}:{last.tb_lineno} {code.co_name}"
+
+
+def _maybe_trace(exc: BaseException) -> None:
+    if os.environ.get("VACANCY_DIGEST_TRACE") != "1":
+        return
+    buffer = io.StringIO()
+    traceback.print_exception(type(exc), exc, exc.__traceback__, file=buffer)
+    print(_redact_secrets(buffer.getvalue()), file=sys.stderr)
+
+
+def _redact_secrets(text: str) -> str:
+    text = re.sub(r"tg://login\?token=\S+", "tg://login?token=<redacted>", text)
+    text = re.sub(r"(?i)(api[_-]?hash|api[_-]?id|password|token)\s*[:=]\s*\S+", r"\1=<redacted>", text)
+    return text
 
 
 def _cmd_login(args, *, stdin_isatty: bool, stdout_isatty: bool) -> int:
