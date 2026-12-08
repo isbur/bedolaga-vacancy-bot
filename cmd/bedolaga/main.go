@@ -33,6 +33,7 @@ func run(args []string) int {
 	fsFlags.SetOutput(os.Stderr)
 	configPath := fsFlags.String("config", "config.json", "путь к JSON-конфигу")
 	qrTimeout := fsFlags.Duration("qr-timeout", 3*time.Minute, "сколько ждать сканирования QR (от 30s)")
+	qrTerminal := fsFlags.Bool("qr-terminal", false, "рисовать QR символами в терминале (в Termux обычно ломается)")
 	fsFlags.Usage = func() {
 		fmt.Fprintf(os.Stderr, `bedolaga — локальный монитор вакансий для Termux (gotd, SQLite, PWA).
 
@@ -77,7 +78,7 @@ func run(args []string) int {
 			return 1
 		}
 		defer st.Close()
-		if err := telegram.Login(ctx, cfg, *qrTimeout); err != nil {
+		if err := telegram.Login(ctx, cfg, telegram.LoginOptions{Timeout: *qrTimeout, TerminalQR: *qrTerminal}); err != nil {
 			return fail(err)
 		}
 		if err := st.SetMeta(ctx, "session_ok", "1"); err != nil {

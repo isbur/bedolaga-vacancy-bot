@@ -33,6 +33,7 @@ dist/
 
 # gotd session (Telethon *.session is a different format and is not reusable)
 *.session.json
+qr-login.png
 config.json
 /bedolaga
 /bedolaga-android-*
