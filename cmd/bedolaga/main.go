@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,25 +33,27 @@ func run(args []string) int {
 	fsFlags := flag.NewFlagSet("bedolaga", flag.ContinueOnError)
 	fsFlags.SetOutput(os.Stderr)
 	configPath := fsFlags.String("config", "config.json", "путь к JSON-конфигу")
-	qrTimeout := fsFlags.Duration("qr-timeout", 3*time.Minute, "сколько ждать сканирования QR (от 30s)")
+	qrTimeout := fsFlags.Duration("qr-timeout", 3*time.Minute, "сколько ждать QR или код из Telegram (от 30s)")
 	qrTerminal := fsFlags.Bool("qr-terminal", false, "рисовать QR символами в терминале (в Termux обычно ломается)")
 	fsFlags.Usage = func() {
 		fmt.Fprintf(os.Stderr, `bedolaga — локальный монитор вакансий для Termux (gotd, SQLite, PWA).
 
 Использование:
   bedolaga -config config.json login
+  bedolaga -config config.json login --phone +79990000000
   bedolaga -config config.json search
   bedolaga -config config.json serve
   bedolaga -config config.json status
 
 Команды ничего не отправляют в Telegram. Сессия Telethon не подходит.
+login без --phone в терминале спрашивает номер; пустая строка оставляет вход по QR.
 `)
 		fsFlags.PrintDefaults()
 	}
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
 	}
-	if fsFlags.NArg() != 1 {
+	if fsFlags.NArg() < 1 {
 		fsFlags.Usage()
 		return 2
 	}
@@ -60,6 +63,19 @@ func run(args []string) int {
 		return 2
 	}
 	command := fsFlags.Arg(0)
+	rest := fsFlags.Args()[1:]
+	var loginPhone string
+	if command == "login" {
+		phone, err := parseLoginFlags(rest)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "bedolaga: %s\n", err)
+			return 2
+		}
+		loginPhone = phone
+	} else if len(rest) != 0 {
+		fsFlags.Usage()
+		return 2
+	}
 	if command == "login" || command == "search" || command == "serve" {
 		if err := cfg.RequireAPI(); err != nil {
 			fmt.Fprintf(os.Stderr, "bedolaga: %s\n", err)
@@ -78,7 +94,7 @@ func run(args []string) int {
 			return 1
 		}
 		defer st.Close()
-		if err := telegram.Login(ctx, cfg, telegram.LoginOptions{Timeout: *qrTimeout, TerminalQR: *qrTerminal}); err != nil {
+		if err := telegram.Login(ctx, cfg, telegram.LoginOptions{Timeout: *qrTimeout, TerminalQR: *qrTerminal, Phone: loginPhone}); err != nil {
 			return fail(err)
 		}
 		if err := st.SetMeta(ctx, "session_ok", "1"); err != nil {
@@ -131,6 +147,23 @@ func run(args []string) int {
 		fsFlags.Usage()
 		return 2
 	}
+}
+
+func parseLoginFlags(args []string) (string, error) {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	phone := fs.String("phone", "", "номер в формате +79990000000; без флага в терминале номер спросят")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "login [--phone +79990000000]\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return "", err
+	}
+	if fs.NArg() != 0 {
+		return "", fmt.Errorf("лишние аргументы у login")
+	}
+	return strings.TrimSpace(*phone), nil
 }
 
 func newService(cfg config.Config, st *store.Store) *app.Service {
