@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -23,12 +24,12 @@ func TestInsertHardAndSoftDedup(t *testing.T) {
 
 	first, err := st.InsertVacancy(ctx, Incoming{
 		MessageID: 100, ChatID: -1002941121338, Text: text, Link: "https://t.me/c/2941121338/100",
-		MessageUnix: 1_700_000_000, MatchedRoles: []string{"DevOps"}, Now: now,
+		MessageUnix: 1_700_000_000, MatchedRoles: []string{"DevOps"}, Now: now, AutoSelect: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !first.Created || first.SoftDuplicate || first.HardDuplicate || first.Vacancy.Status != StatusNew {
+	if !first.Created || first.SoftDuplicate || first.HardDuplicate || first.Vacancy.Status != StatusNew || !first.Vacancy.Selected || first.Vacancy.SelectionSource != SelectionAuto {
 		t.Fatalf("first %+v", first)
 	}
 
@@ -52,7 +53,7 @@ func TestInsertHardAndSoftDedup(t *testing.T) {
 
 	soft, err := st.InsertVacancy(ctx, Incoming{
 		MessageID: 250, ChatID: -1002941121338, Text: repost, Link: "https://t.me/c/2941121338/250",
-		MessageUnix: 1_700_000_100, MatchedRoles: []string{"DevOps"}, Now: later,
+		MessageUnix: 1_700_000_100, MatchedRoles: []string{"DevOps"}, Now: later, AutoSelect: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -63,14 +64,14 @@ func TestInsertHardAndSoftDedup(t *testing.T) {
 	if soft.Vacancy.DuplicateOf == nil || *soft.Vacancy.DuplicateOf != first.Vacancy.ID {
 		t.Fatalf("duplicate_of %+v", soft.Vacancy.DuplicateOf)
 	}
-	if soft.Vacancy.Status != StatusArchived {
-		t.Fatalf("status %s", soft.Vacancy.Status)
+	if soft.Vacancy.Status != StatusArchived || soft.Vacancy.Selected {
+		t.Fatalf("status %s selected %v", soft.Vacancy.Status, soft.Vacancy.Selected)
 	}
 
 	other, err := st.InsertVacancy(ctx, Incoming{
 		MessageID: 300, ChatID: -1002941121338, Text: "#вакансия системный администратор банка",
 		Link: "https://t.me/c/2941121338/300", MessageUnix: 1_700_000_200,
-		MatchedRoles: []string{"системный администратор"}, Now: later,
+		MatchedRoles: []string{"системный администратор"}, Now: later, AutoSelect: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +80,7 @@ func TestInsertHardAndSoftDedup(t *testing.T) {
 		t.Fatalf("other %+v", other)
 	}
 
-	listed, err := st.List(ctx, StatusNew, 20, 0)
+	listed, err := st.List(ctx, ViewSelected, 20, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +90,7 @@ func TestInsertHardAndSoftDedup(t *testing.T) {
 	if listed[0].MessageID != 300 || listed[1].MessageID != 100 {
 		t.Fatalf("order %+v %+v", listed[0].MessageID, listed[1].MessageID)
 	}
-	all, err := st.List(ctx, "all", 20, 0)
+	all, err := st.List(ctx, ViewAll, 20, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,6 +170,110 @@ func TestRuns(t *testing.T) {
 	last, ok, err := st.LastRun(ctx)
 	if err != nil || !ok || last.ID != id2 {
 		t.Fatalf("last %+v %v %v", last, ok, err)
+	}
+}
+
+func TestManualSelectSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "v.sqlite")
+	ctx := context.Background()
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.InsertVacancy(ctx, Incoming{
+		MessageID: 7, ChatID: -1002941121338, Text: "#вакансия дизайнер",
+		Link: "https://t.me/c/2941121338/7", MessageUnix: 50,
+		MatchedRoles: []string{}, Now: time.Unix(50, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Vacancy.Selected {
+		t.Fatal("unmatched post must not be auto-selected")
+	}
+	picked, err := st.Select(ctx, saved.Vacancy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !picked.Selected || picked.SelectionSource != SelectionManual {
+		t.Fatalf("%+v", picked)
+	}
+	again, err := st.Select(ctx, saved.Vacancy.ID)
+	if err != nil || again.SelectionSource != SelectionManual {
+		t.Fatalf("repeat %+v %v", again, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	row, err := reopened.Get(ctx, saved.Vacancy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !row.Selected || row.SelectionSource != SelectionManual {
+		t.Fatalf("reopened %+v", row)
+	}
+	selected, err := reopened.List(ctx, ViewSelected, 10, 0)
+	if err != nil || len(selected) != 1 || selected[0].ID != row.ID {
+		t.Fatalf("selected %+v %v", selected, err)
+	}
+}
+
+func TestMigrateMarksOldRoleMatchesSelected(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "old.sqlite")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE vacancies (
+  id INTEGER PRIMARY KEY,
+  message_id INTEGER NOT NULL UNIQUE,
+  chat_id INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  text TEXT NOT NULL,
+  link TEXT NOT NULL,
+  message_unix INTEGER NOT NULL,
+  matched_roles TEXT NOT NULL,
+  status TEXT NOT NULL,
+  first_seen_unix INTEGER NOT NULL,
+  last_seen_unix INTEGER NOT NULL,
+  duplicate_of INTEGER
+);
+INSERT INTO vacancies (
+  message_id, chat_id, content_hash, text, link, message_unix, matched_roles,
+  status, first_seen_unix, last_seen_unix
+) VALUES
+  (1, -100, 'a', '#вакансия DevOps', 'https://t.me/c/1/1', 10, '["DevOps"]', 'new', 10, 10),
+  (2, -100, 'a', '#вакансия DevOps', 'https://t.me/c/1/2', 11, '["DevOps"]', 'archived', 11, 11);
+PRAGMA user_version = 1;
+`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	selected, err := st.List(context.Background(), ViewSelected, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selected) != 1 || selected[0].MessageID != 1 || selected[0].SelectionSource != SelectionAuto {
+		t.Fatalf("%+v", selected)
+	}
+	all, err := st.List(context.Background(), ViewAll, 10, 0)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("all %+v %v", all, err)
 	}
 }
 

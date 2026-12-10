@@ -1,7 +1,7 @@
 const app = document.querySelector("#app");
 const notice = document.querySelector("#notice");
 const searchButton = document.querySelector("#search");
-let feedMode = "new";
+let feedMode = "selected";
 
 function showNotice(text) {
   if (!text) {
@@ -45,10 +45,16 @@ function roles(list, duplicate) {
   return `<div class="roles">${badges}${dup}</div>`;
 }
 
+function selectionMark(item) {
+  if (!item.selected) return "";
+  const how = item.selection_source === "manual" ? "вручную" : "авто";
+  return `<span class="badge">в отобранных · ${how}</span>`;
+}
+
 async function renderFeed() {
   app.innerHTML = `<div class="filters">
-    <button type="button" data-mode="new" class="${feedMode === "new" ? "active" : ""}">Новые</button>
-    <button type="button" data-mode="all" class="${feedMode === "all" ? "active" : ""}">Все</button>
+    <button type="button" data-mode="selected" class="${feedMode === "selected" ? "active" : ""}">Отобранные</button>
+    <button type="button" data-mode="all" class="${feedMode === "all" ? "active" : ""}">Все сохранённые</button>
   </div><div id="feed" class="muted">Загрузка…</div>`;
   app.querySelectorAll("[data-mode]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -57,20 +63,38 @@ async function renderFeed() {
     });
   });
   try {
-    const data = await api(`/api/vacancies?status=${feedMode}`);
+    const data = await api(`/api/vacancies?view=${feedMode}`);
     const host = document.querySelector("#feed");
     if (!data.vacancies.length) {
       host.className = "empty";
-      host.textContent = "Пока пусто. Нажмите «Искать сейчас» или дождитесь ежедневного запуска.";
+      host.textContent = feedMode === "selected"
+        ? "В отобранных пока пусто. Автофильтр DevOps/сисадмин сработает при поиске, либо добавьте пост во «Все сохранённые»."
+        : "Пока нет сохранённых постов с #вакансия. Нажмите «Искать сейчас» или дождитесь ежедневного запуска.";
       return;
     }
     host.className = "";
     host.innerHTML = data.vacancies.map((item) => `
-      <a class="card" href="#/v/${item.id}">
-        <div class="meta">${esc(item.message_at)} · ${esc(item.status)}</div>
-        ${roles(item.matched_roles, item.duplicate_of)}
-        <p class="snippet">${esc(item.text.slice(0, 280))}</p>
-      </a>`).join("");
+      <article class="card">
+        <a href="#/v/${item.id}">
+          <div class="meta">${esc(item.message_at)} · ${esc(item.status)}</div>
+          ${roles(item.matched_roles, item.duplicate_of)}
+          ${selectionMark(item)}
+          <p class="snippet">${esc(item.text.slice(0, 280))}</p>
+        </a>
+        ${item.selected ? "" : `<div class="row"><button type="button" data-select="${item.id}">В отобранные</button></div>`}
+      </article>`).join("");
+    host.querySelectorAll("[data-select]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          await api(`/api/vacancies/${button.dataset.select}/select`, { method: "POST" });
+          renderFeed();
+        } catch (error) {
+          showNotice(error.message);
+          button.disabled = false;
+        }
+      });
+    });
   } catch (error) {
     document.querySelector("#feed").textContent = error.message;
   }
@@ -83,17 +107,35 @@ async function renderDetail(id) {
     const read = item.status === "new"
       ? `<button id="mark" type="button">Прочитано</button>`
       : "";
+    const pick = item.selected
+      ? `<span class="badge">Уже в отобранных</span>`
+      : `<button id="select" type="button">В отобранные</button>`;
     app.innerHTML = `
       <a class="meta" href="#/">← Лента</a>
       <article class="panel">
         <div class="meta">${esc(item.message_at)} · ${esc(item.status)} · #${item.message_id}</div>
         ${roles(item.matched_roles, item.duplicate_of)}
+        ${selectionMark(item)}
         <p class="full">${esc(item.text)}</p>
         <div class="row">
           <a class="linkish" href="${esc(item.link)}" target="_blank" rel="noopener">Открыть в Telegram</a>
+          ${pick}
           ${read}
         </div>
       </article>`;
+    const select = document.querySelector("#select");
+    if (select) {
+      select.addEventListener("click", async () => {
+        select.disabled = true;
+        try {
+          await api(`/api/vacancies/${id}/select`, { method: "POST" });
+          renderDetail(id);
+        } catch (error) {
+          showNotice(error.message);
+          select.disabled = false;
+        }
+      });
+    }
     const mark = document.querySelector("#mark");
     if (mark) {
       mark.addEventListener("click", async () => {
@@ -124,7 +166,7 @@ async function renderStatus() {
     app.innerHTML = `
       <section class="panel">
         <h2>База</h2>
-        <p>новых ${status.counts.new} · прочитанных ${status.counts.read} · повторов ${status.counts.archived} · всего ${status.counts.total}</p>
+        <p>отобранных ${status.counts.selected} · всего ${status.counts.total} · новых ${status.counts.new} · прочитанных ${status.counts.read} · повторов ${status.counts.archived}</p>
         <p class="muted">${esc(session)}. Файл сессии: ${status.session_file ? "есть" : "нет"}.</p>
       </section>
       <section class="panel">

@@ -52,7 +52,7 @@ func TestRunFiltersDedupsAndCompletesCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Found != 2 || result.Added != 1 {
+	if result.Found != 3 || result.Added != 2 {
 		t.Fatalf("result %+v", result)
 	}
 	if len(calls) != 2 || calls[0].OffsetID != 0 || calls[1].OffsetID == 0 {
@@ -65,22 +65,52 @@ func TestRunFiltersDedupsAndCompletesCursor(t *testing.T) {
 	if cur.MessageID != 30 || cur.BackfillBefore != 0 {
 		t.Fatalf("cursor %+v", cur)
 	}
-	newRows, err := st.List(ctx, store.StatusNew, 10, 0)
+	selected, err := st.List(ctx, store.ViewSelected, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(newRows) != 1 || newRows[0].MessageID != 30 {
-		t.Fatalf("new %+v", newRows)
+	if len(selected) != 1 || selected[0].MessageID != 30 || selected[0].SelectionSource != store.SelectionAuto {
+		t.Fatalf("selected %+v", selected)
 	}
-	all, err := st.List(ctx, "all", 10, 0)
+	all, err := st.List(ctx, store.ViewAll, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(all) != 2 {
-		t.Fatalf("stored %d, docker-only post must be absent", len(all))
+	if len(all) != 3 {
+		t.Fatalf("stored %d, every #вакансия post should be kept", len(all))
 	}
-	if all[1].MessageID != 10 || all[1].DuplicateOf == nil {
-		t.Fatalf("soft duplicate %+v", all[1])
+	var dockerRow, repostRow store.Vacancy
+	for _, row := range all {
+		switch row.MessageID {
+		case 20:
+			dockerRow = row
+		case 10:
+			repostRow = row
+		}
+	}
+	if dockerRow.Selected || dockerRow.ID == 0 {
+		t.Fatalf("docker-only post %+v", dockerRow)
+	}
+	if repostRow.DuplicateOf == nil || repostRow.Selected {
+		t.Fatalf("soft duplicate %+v", repostRow)
+	}
+	picked, err := st.Select(ctx, dockerRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !picked.Selected || picked.SelectionSource != store.SelectionManual {
+		t.Fatalf("manual %+v", picked)
+	}
+	again, err := st.Select(ctx, dockerRow.ID)
+	if err != nil || again.SelectionSource != store.SelectionManual {
+		t.Fatalf("second select %+v %v", again, err)
+	}
+	selected, err = st.List(ctx, store.ViewSelected, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selected) != 2 {
+		t.Fatalf("selected after manual %d", len(selected))
 	}
 
 	// The next run asks only for ids above the checkpoint and adds nothing.

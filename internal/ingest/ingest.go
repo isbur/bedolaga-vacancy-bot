@@ -24,9 +24,9 @@ type Stats struct {
 	Added    int
 }
 
-// Apply filters hits and inserts matches. The cursor is the caller's job:
-// every hit is examined, including ones that fail the role filter, so the
-// checkpoint can move past them.
+// Apply stores every hit that carries the vacancy hashtag. Role matches are
+// marked selected automatically. The cursor is the caller's job: every hit is
+// examined, including ones without the hashtag, so the checkpoint can move past them.
 func Apply(ctx context.Context, st *store.Store, filters *filter.Filters, chatID int64, hits []Hit, now time.Time) (Stats, error) {
 	var stats Stats
 	for _, hit := range hits {
@@ -38,7 +38,7 @@ func Apply(ctx context.Context, st *store.Store, filters *filter.Filters, chatID
 		if err != nil {
 			return stats, err
 		}
-		if !matched.OK() {
+		if len(matched.Hashtags) == 0 {
 			continue
 		}
 		link, err := links.MessageLink(chatID, hit.MessageID)
@@ -54,6 +54,7 @@ func Apply(ctx context.Context, st *store.Store, filters *filter.Filters, chatID
 			MessageUnix:  hit.Unix,
 			MatchedRoles: matched.Roles,
 			Now:          now,
+			AutoSelect:   len(matched.Roles) > 0,
 		})
 		if err != nil {
 			return stats, err

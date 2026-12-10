@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,7 +27,15 @@ func TestListReadStatusAndSearch(t *testing.T) {
 	_, err := svc.Store.InsertVacancy(ctx, store.Incoming{
 		MessageID: 10, ChatID: svc.Cfg.ChatID, Text: "#вакансия DevOps инженер",
 		Link: "https://t.me/c/2941121338/10", MessageUnix: 1_700_000_000,
-		MatchedRoles: []string{"DevOps"}, Now: time.Unix(1_700_000_100, 0),
+		MatchedRoles: []string{"DevOps"}, Now: time.Unix(1_700_000_100, 0), AutoSelect: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := svc.Store.InsertVacancy(ctx, store.Incoming{
+		MessageID: 12, ChatID: svc.Cfg.ChatID, Text: "#вакансия дизайнер интерфейсов",
+		Link: "https://t.me/c/2941121338/12", MessageUnix: 1_700_000_300,
+		MatchedRoles: nil, Now: time.Unix(1_700_000_300, 0),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +43,7 @@ func TestListReadStatusAndSearch(t *testing.T) {
 	_, err = svc.Store.InsertVacancy(ctx, store.Incoming{
 		MessageID: 11, ChatID: svc.Cfg.ChatID, Text: "#вакансия DevOps инженер",
 		Link: "https://t.me/c/2941121338/11", MessageUnix: 1_700_000_200,
-		MatchedRoles: []string{"DevOps"}, Now: time.Unix(1_700_000_200, 0),
+		MatchedRoles: []string{"DevOps"}, Now: time.Unix(1_700_000_200, 0), AutoSelect: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -45,15 +54,47 @@ func TestListReadStatusAndSearch(t *testing.T) {
 	var feed struct {
 		Vacancies []app.VacancyJSON `json:"vacancies"`
 	}
-	getJSON(t, ts.URL+"/api/vacancies?status=new", &feed)
-	if len(feed.Vacancies) != 1 || feed.Vacancies[0].MessageID != 10 {
-		t.Fatalf("feed %+v", feed.Vacancies)
+	getJSON(t, ts.URL+"/api/vacancies?view=selected", &feed)
+	if len(feed.Vacancies) != 1 || feed.Vacancies[0].MessageID != 10 || !feed.Vacancies[0].Selected {
+		t.Fatalf("selected %+v", feed.Vacancies)
 	}
 	if !strings.Contains(feed.Vacancies[0].Link, "/10") {
 		t.Fatal(feed.Vacancies[0].Link)
 	}
+	getJSON(t, ts.URL+"/api/vacancies?view=all", &feed)
+	if len(feed.Vacancies) != 3 {
+		t.Fatalf("all saved %d", len(feed.Vacancies))
+	}
 
-	res, err := http.Post(ts.URL+"/api/vacancies/1/read", "application/json", nil)
+	res, err := http.Post(ts.URL+"/api/vacancies/"+strconv.FormatInt(plain.Vacancy.ID, 10)+"/select", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("select %d", res.StatusCode)
+	}
+	var picked app.VacancyJSON
+	if err := json.NewDecoder(res.Body).Decode(&picked); err != nil {
+		t.Fatal(err)
+	}
+	if !picked.Selected || picked.SelectionSource != store.SelectionManual {
+		t.Fatalf("picked %+v", picked)
+	}
+	resAgain, err := http.Post(ts.URL+"/api/vacancies/"+strconv.FormatInt(plain.Vacancy.ID, 10)+"/select", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resAgain.Body.Close()
+	if resAgain.StatusCode != http.StatusOK {
+		t.Fatalf("select again %d", resAgain.StatusCode)
+	}
+	getJSON(t, ts.URL+"/api/vacancies?view=selected", &feed)
+	if len(feed.Vacancies) != 2 {
+		t.Fatalf("selected after manual %+v", feed.Vacancies)
+	}
+
+	res, err = http.Post(ts.URL+"/api/vacancies/1/read", "application/json", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,14 +102,14 @@ func TestListReadStatusAndSearch(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("read %d", res.StatusCode)
 	}
-	getJSON(t, ts.URL+"/api/vacancies?status=new", &feed)
-	if len(feed.Vacancies) != 0 {
-		t.Fatalf("still new %+v", feed.Vacancies)
+	getJSON(t, ts.URL+"/api/vacancies?view=selected", &feed)
+	if len(feed.Vacancies) != 2 {
+		t.Fatalf("read must not drop a selected post %+v", feed.Vacancies)
 	}
 
 	var status app.StatusJSON
 	getJSON(t, ts.URL+"/api/status", &status)
-	if status.Counts.Read != 1 || status.Counts.Archived != 1 || status.Counts.Total != 2 {
+	if status.Counts.Read != 1 || status.Counts.Archived != 1 || status.Counts.Selected != 2 || status.Counts.Total != 3 {
 		t.Fatalf("counts %+v", status.Counts)
 	}
 	if status.Schedule.Hour != 23 || status.Schedule.Timezone != "UTC" {

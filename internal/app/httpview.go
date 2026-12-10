@@ -10,17 +10,19 @@ import (
 
 // VacancyJSON is the HTTP/CLI shape of one vacancy. It has no secrets.
 type VacancyJSON struct {
-	ID           int64    `json:"id"`
-	MessageID    int64    `json:"message_id"`
-	ChatID       int64    `json:"chat_id"`
-	Text         string   `json:"text"`
-	Link         string   `json:"link"`
-	MessageAt    string   `json:"message_at"`
-	MatchedRoles []string `json:"matched_roles"`
-	Status       string   `json:"status"`
-	FirstSeenAt  string   `json:"first_seen_at"`
-	LastSeenAt   string   `json:"last_seen_at"`
-	DuplicateOf  *int64   `json:"duplicate_of,omitempty"`
+	ID              int64    `json:"id"`
+	MessageID       int64    `json:"message_id"`
+	ChatID          int64    `json:"chat_id"`
+	Text            string   `json:"text"`
+	Link            string   `json:"link"`
+	MessageAt       string   `json:"message_at"`
+	MatchedRoles    []string `json:"matched_roles"`
+	Status          string   `json:"status"`
+	Selected        bool     `json:"selected"`
+	SelectionSource string   `json:"selection_source"`
+	FirstSeenAt     string   `json:"first_seen_at"`
+	LastSeenAt      string   `json:"last_seen_at"`
+	DuplicateOf     *int64   `json:"duplicate_of,omitempty"`
 }
 
 // RunJSON is one search run.
@@ -50,6 +52,7 @@ type CountsJSON struct {
 	New      int `json:"new"`
 	Read     int `json:"read"`
 	Archived int `json:"archived"`
+	Selected int `json:"selected"`
 	Total    int `json:"total"`
 }
 
@@ -74,17 +77,19 @@ type ScheduleJSON struct {
 // Present converts a stored vacancy into the API shape.
 func (s *Service) Present(v store.Vacancy) VacancyJSON {
 	return VacancyJSON{
-		ID:           v.ID,
-		MessageID:    v.MessageID,
-		ChatID:       v.ChatID,
-		Text:         v.Text,
-		Link:         v.Link,
-		MessageAt:    s.stamp(v.MessageUnix),
-		MatchedRoles: v.MatchedRoles,
-		Status:       v.Status,
-		FirstSeenAt:  s.stamp(v.FirstSeenUnix),
-		LastSeenAt:   s.stamp(v.LastSeenUnix),
-		DuplicateOf:  v.DuplicateOf,
+		ID:              v.ID,
+		MessageID:       v.MessageID,
+		ChatID:          v.ChatID,
+		Text:            v.Text,
+		Link:            v.Link,
+		MessageAt:       s.stamp(v.MessageUnix),
+		MatchedRoles:    v.MatchedRoles,
+		Status:          v.Status,
+		Selected:        v.Selected,
+		SelectionSource: v.SelectionSource,
+		FirstSeenAt:     s.stamp(v.FirstSeenUnix),
+		LastSeenAt:      s.stamp(v.LastSeenUnix),
+		DuplicateOf:     v.DuplicateOf,
 	}
 }
 
@@ -133,7 +138,7 @@ func (s *Service) Snapshot(ctx context.Context) (StatusJSON, error) {
 		SessionOK:     sessionOK == "1",
 		SearchRunning: s.Running(),
 		Counts: CountsJSON{
-			New: counts.New, Read: counts.Read, Archived: counts.Archived, Total: counts.Total,
+			New: counts.New, Read: counts.Read, Archived: counts.Archived, Selected: counts.Selected, Total: counts.Total,
 		},
 		Checkpoint: CheckpointJSON{
 			MessageID:        cur.MessageID,

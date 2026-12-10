@@ -31,7 +31,9 @@ CREATE TABLE IF NOT EXISTS vacancies (
   status TEXT NOT NULL CHECK (status IN ('new', 'read', 'archived')),
   first_seen_unix INTEGER NOT NULL,
   last_seen_unix INTEGER NOT NULL,
-  duplicate_of INTEGER REFERENCES vacancies(id)
+  duplicate_of INTEGER REFERENCES vacancies(id),
+  selected INTEGER NOT NULL DEFAULT 0,
+  selection_source TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_vacancies_hash ON vacancies(content_hash);
 CREATE INDEX IF NOT EXISTS idx_vacancies_status_date ON vacancies(status, message_unix DESC);
@@ -52,7 +54,7 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 `
 
-const vacancyCols = `id, message_id, chat_id, content_hash, text, link, message_unix, matched_roles, status, first_seen_unix, last_seen_unix, duplicate_of`
+const vacancyCols = `id, message_id, chat_id, content_hash, text, link, message_unix, matched_roles, status, first_seen_unix, last_seen_unix, duplicate_of, selected, selection_source`
 
 // Status values stored on a vacancy.
 const (
@@ -61,20 +63,34 @@ const (
 	StatusArchived = "archived"
 )
 
+// Views for the PWA. Selected is the automatic DevOps filter plus manual adds.
+const (
+	ViewSelected = "selected"
+	ViewAll      = "all"
+)
+
+// How a post entered the selected view.
+const (
+	SelectionAuto   = "auto"
+	SelectionManual = "manual"
+)
+
 // Vacancy is one stored post.
 type Vacancy struct {
-	ID            int64
-	MessageID     int64
-	ChatID        int64
-	ContentHash   string
-	Text          string
-	Link          string
-	MessageUnix   int64
-	MatchedRoles  []string
-	Status        string
-	FirstSeenUnix int64
-	LastSeenUnix  int64
-	DuplicateOf   *int64
+	ID              int64
+	MessageID       int64
+	ChatID          int64
+	ContentHash     string
+	Text            string
+	Link            string
+	MessageUnix     int64
+	MatchedRoles    []string
+	Status          string
+	FirstSeenUnix   int64
+	LastSeenUnix    int64
+	DuplicateOf     *int64
+	Selected        bool
+	SelectionSource string
 }
 
 // Incoming is a role-matched message ready to insert.
@@ -86,6 +102,9 @@ type Incoming struct {
 	MessageUnix  int64
 	MatchedRoles []string
 	Now          time.Time
+	// AutoSelect marks a non-duplicate role match for the selected view.
+	// Soft duplicates stay unselected so near-reposts do not crowd that view.
+	AutoSelect bool
 }
 
 // Outcome describes hard (message id) and soft (content hash) dedup.
@@ -112,6 +131,7 @@ type Counts struct {
 	New      int
 	Read     int
 	Archived int
+	Selected int
 	Total    int
 }
 
@@ -142,15 +162,50 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(schema); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return &Store{db: db}, nil
+}
+
+func migrate(db *sql.DB) error {
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version < 2 {
+		if err := addVacancyColumn(db, "selected", `INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if err := addVacancyColumn(db, "selection_source", `TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+		// Rows saved before this column existed were role matches. Soft duplicates
+		// are archived and stay out of the selected view.
+		if _, err := db.Exec(`
+UPDATE vacancies
+SET selected = 1, selection_source = 'auto'
+WHERE status IN ('new', 'read') AND selected = 0`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {
+			return err
+		}
+	}
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_vacancies_selected_date ON vacancies(selected, message_unix DESC)`)
+	return err
+}
+
+func addVacancyColumn(db *sql.DB, name, decl string) error {
+	_, err := db.Exec(`ALTER TABLE vacancies ADD COLUMN ` + name + ` ` + decl)
+	if err == nil || strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return nil
+	}
+	return err
 }
 
 // Close closes the database.
@@ -210,18 +265,23 @@ func (s *Store) InsertVacancy(ctx context.Context, in Incoming) (Outcome, error)
 	status := StatusNew
 	var dup any
 	soft := false
+	selected := 0
+	source := ""
 	if canonical.Valid {
 		status = StatusArchived
 		dup = canonical.Int64
 		soft = true
+	} else if in.AutoSelect {
+		selected = 1
+		source = SelectionAuto
 	}
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO vacancies (
   message_id, chat_id, content_hash, text, link, message_unix, matched_roles,
-  status, first_seen_unix, last_seen_unix, duplicate_of
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  status, first_seen_unix, last_seen_unix, duplicate_of, selected, selection_source
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.MessageID, in.ChatID, hash, in.Text, in.Link, in.MessageUnix, string(roles),
-		status, nowUnix, nowUnix, dup)
+		status, nowUnix, nowUnix, dup, selected, source)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -251,9 +311,12 @@ func (s *Store) Get(ctx context.Context, id int64) (Vacancy, error) {
 // ErrNotFound is returned when a vacancy id does not exist.
 var ErrNotFound = errors.New("вакансия не найдена")
 
-// List returns vacancies newest first. status "all" skips the status filter.
-// Any other status is matched exactly (new, read, archived).
-func (s *Store) List(ctx context.Context, status string, limit, offset int) ([]Vacancy, error) {
+// List returns vacancies newest first. ViewSelected keeps automatic and manual
+// picks. ViewAll returns every stored #вакансия post.
+func (s *Store) List(ctx context.Context, view string, limit, offset int) ([]Vacancy, error) {
+	if view != ViewSelected && view != ViewAll {
+		return nil, fmt.Errorf("неизвестный вид %q", view)
+	}
 	if limit <= 0 {
 		limit = 50
 	}
@@ -262,9 +325,8 @@ func (s *Store) List(ctx context.Context, status string, limit, offset int) ([]V
 	}
 	q := `SELECT ` + vacancyCols + ` FROM vacancies`
 	args := []any{}
-	if status != "all" {
-		q += ` WHERE status = ?`
-		args = append(args, status)
+	if view == ViewSelected {
+		q += ` WHERE selected = 1`
 	}
 	q += ` ORDER BY message_unix DESC, message_id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
@@ -305,6 +367,30 @@ func (s *Store) MarkRead(ctx context.Context, id int64) (Vacancy, error) {
 	return s.Get(ctx, id)
 }
 
+// Select adds a saved post to the selected view. A post that is already
+// selected (automatically or by hand) is returned unchanged.
+func (s *Store) Select(ctx context.Context, id int64) (Vacancy, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE vacancies
+SET selected = 1, selection_source = ?
+WHERE id = ? AND selected = 0`, SelectionManual, id)
+	if err != nil {
+		return Vacancy{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Vacancy{}, err
+	}
+	row, err := s.Get(ctx, id)
+	if err != nil {
+		return Vacancy{}, err
+	}
+	if n == 0 && !row.Selected {
+		return Vacancy{}, ErrNotFound
+	}
+	return row, nil
+}
+
 // Counts returns row counts by status.
 func (s *Store) Counts(ctx context.Context) (Counts, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM vacancies GROUP BY status`)
@@ -329,7 +415,13 @@ func (s *Store) Counts(ctx context.Context) (Counts, error) {
 		}
 		c.Total += n
 	}
-	return c, rows.Err()
+	if err := rows.Err(); err != nil {
+		return Counts{}, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vacancies WHERE selected = 1`).Scan(&c.Selected); err != nil {
+		return Counts{}, err
+	}
+	return c, nil
 }
 
 // StartRun opens a run row and marks any leftover running row as failed.
@@ -494,13 +586,15 @@ func scanVacancy(row scanner) (Vacancy, error) {
 	var v Vacancy
 	var roles string
 	var dup sql.NullInt64
+	var selected int
 	err := row.Scan(
 		&v.ID, &v.MessageID, &v.ChatID, &v.ContentHash, &v.Text, &v.Link, &v.MessageUnix,
-		&roles, &v.Status, &v.FirstSeenUnix, &v.LastSeenUnix, &dup,
+		&roles, &v.Status, &v.FirstSeenUnix, &v.LastSeenUnix, &dup, &selected, &v.SelectionSource,
 	)
 	if err != nil {
 		return Vacancy{}, err
 	}
+	v.Selected = selected != 0
 	if err := json.Unmarshal([]byte(roles), &v.MatchedRoles); err != nil {
 		return Vacancy{}, fmt.Errorf("matched_roles: %w", err)
 	}

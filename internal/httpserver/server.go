@@ -24,12 +24,12 @@ func init() {
 func New(svc *app.Service, assets fs.FS) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/vacancies", func(w http.ResponseWriter, r *http.Request) {
-		status := r.URL.Query().Get("status")
-		if status == "" {
-			status = store.StatusNew
+		view := r.URL.Query().Get("view")
+		if view == "" {
+			view = store.ViewSelected
 		}
-		if status != store.StatusNew && status != "all" && status != store.StatusRead && status != store.StatusArchived {
-			writeErr(w, http.StatusBadRequest, "status должен быть new, read, archived или all")
+		if view != store.ViewSelected && view != store.ViewAll {
+			writeErr(w, http.StatusBadRequest, "view должен быть selected или all")
 			return
 		}
 		limit := queryInt(r, "limit", 50)
@@ -37,7 +37,7 @@ func New(svc *app.Service, assets fs.FS) http.Handler {
 			limit = 200
 		}
 		offset := queryInt(r, "offset", 0)
-		rows, err := svc.Store.List(r.Context(), status, limit, offset)
+		rows, err := svc.Store.List(r.Context(), view, limit, offset)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, app.PublicError(err))
 			return
@@ -70,6 +70,22 @@ func New(svc *app.Service, assets fs.FS) http.Handler {
 			return
 		}
 		row, err := svc.Store.MarkRead(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "вакансия не найдена")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, app.PublicError(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, svc.Present(row))
+	})
+	mux.HandleFunc("POST /api/vacancies/{id}/select", func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		row, err := svc.Store.Select(r.Context(), id)
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "вакансия не найдена")
 			return

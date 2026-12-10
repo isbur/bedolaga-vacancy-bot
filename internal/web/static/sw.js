@@ -1,4 +1,4 @@
-const CACHE = "bedolaga-shell-v2";
+const CACHE = "bedolaga-shell-v3";
 const SHELL = ["/", "/app.css", "/app.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
