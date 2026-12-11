@@ -1,6 +1,9 @@
 package web
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestShellIsEmbedded(t *testing.T) {
 	for _, name := range []string{
@@ -21,5 +24,25 @@ func TestShellIsEmbedded(t *testing.T) {
 		if err != nil || stat.Size() == 0 {
 			t.Fatalf("%s empty", name)
 		}
+	}
+}
+
+func TestUnselectControlIsInTheShell(t *testing.T) {
+	js, err := Static.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(js)
+	for _, needle := range []string{"Убрать из отобранных", "/unselect", "В отобранные"} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("shell missing %q", needle)
+		}
+	}
+	sw, err := Static.ReadFile("static/sw.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sw), `const CACHE = "bedolaga-shell-v4"`) {
+		t.Fatal("service worker cache was not bumped")
 	}
 }

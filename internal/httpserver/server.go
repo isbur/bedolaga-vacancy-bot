@@ -96,6 +96,22 @@ func New(svc *app.Service, assets fs.FS) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, svc.Present(row))
 	})
+	mux.HandleFunc("POST /api/vacancies/{id}/unselect", func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		row, err := svc.Store.Unselect(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "вакансия не найдена")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, app.PublicError(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, svc.Present(row))
+	})
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		view, err := svc.Snapshot(r.Context())
 		if err != nil {

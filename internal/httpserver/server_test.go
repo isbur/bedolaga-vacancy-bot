@@ -130,6 +130,129 @@ func TestListReadStatusAndSearch(t *testing.T) {
 	}
 }
 
+func TestUnselectKeepsPostAndBlocksAutoSelect(t *testing.T) {
+	svc := testService(t, func(context.Context) (monitor.Result, error) {
+		return monitor.Result{}, nil
+	})
+	ctx := context.Background()
+	auto, err := svc.Store.InsertVacancy(ctx, store.Incoming{
+		MessageID: 30, ChatID: svc.Cfg.ChatID, Text: "#вакансия DevOps инженер",
+		Link: "https://t.me/c/2941121338/30", MessageUnix: 300,
+		MatchedRoles: []string{"DevOps"}, Now: time.Unix(300, 0), AutoSelect: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := svc.Store.InsertVacancy(ctx, store.Incoming{
+		MessageID: 20, ChatID: svc.Cfg.ChatID, Text: "#вакансия дизайнер",
+		Link: "https://t.me/c/2941121338/20", MessageUnix: 200,
+		MatchedRoles: nil, Now: time.Unix(200, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(New(svc, os.DirFS(".")))
+	t.Cleanup(ts.Close)
+
+	res, err := http.Post(ts.URL+"/api/vacancies/"+strconv.FormatInt(plain.Vacancy.ID, 10)+"/select", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("select %d", res.StatusCode)
+	}
+
+	removed := postVacancy(t, ts.URL+"/api/vacancies/"+strconv.FormatInt(auto.Vacancy.ID, 10)+"/unselect")
+	if removed.Selected || removed.ID != auto.Vacancy.ID || removed.Text != auto.Vacancy.Text || removed.Status != store.StatusNew {
+		t.Fatalf("unselect auto %+v", removed)
+	}
+	removed = postVacancy(t, ts.URL+"/api/vacancies/"+strconv.FormatInt(plain.Vacancy.ID, 10)+"/unselect")
+	if removed.Selected || removed.SelectionSource != "" {
+		t.Fatalf("unselect manual %+v", removed)
+	}
+	again := postVacancy(t, ts.URL+"/api/vacancies/"+strconv.FormatInt(plain.Vacancy.ID, 10)+"/unselect")
+	if again.Selected {
+		t.Fatalf("repeat %+v", again)
+	}
+
+	var feed struct {
+		Vacancies []app.VacancyJSON `json:"vacancies"`
+	}
+	getJSON(t, ts.URL+"/api/vacancies?view=selected", &feed)
+	if len(feed.Vacancies) != 0 {
+		t.Fatalf("selected %+v", feed.Vacancies)
+	}
+	getJSON(t, ts.URL+"/api/vacancies?view=all", &feed)
+	if len(feed.Vacancies) != 2 {
+		t.Fatalf("all %d", len(feed.Vacancies))
+	}
+	var one app.VacancyJSON
+	getJSON(t, ts.URL+"/api/vacancies/"+strconv.FormatInt(auto.Vacancy.ID, 10), &one)
+	if one.Text == "" || one.Selected {
+		t.Fatalf("detail %+v", one)
+	}
+
+	missing, err := http.Post(ts.URL+"/api/vacancies/999/unselect", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer missing.Body.Close()
+	if missing.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing %d", missing.StatusCode)
+	}
+
+	for _, id := range []int64{30, 20} {
+		if _, err := svc.Store.InsertVacancy(ctx, store.Incoming{
+			MessageID: id, ChatID: svc.Cfg.ChatID, Text: "повтор",
+			Link: "https://t.me/c/2941121338/" + strconv.FormatInt(id, 10), MessageUnix: 400,
+			MatchedRoles: []string{"DevOps"}, Now: time.Unix(400, 0), AutoSelect: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	getJSON(t, ts.URL+"/api/vacancies?view=selected", &feed)
+	if len(feed.Vacancies) != 0 {
+		t.Fatalf("auto-filter restored %+v", feed.Vacancies)
+	}
+	getJSON(t, ts.URL+"/api/vacancies?view=all", &feed)
+	if len(feed.Vacancies) != 2 {
+		t.Fatalf("all after ingest %d", len(feed.Vacancies))
+	}
+
+	back := postVacancy(t, ts.URL+"/api/vacancies/"+strconv.FormatInt(auto.Vacancy.ID, 10)+"/select")
+	if !back.Selected || back.SelectionSource != store.SelectionManual {
+		t.Fatalf("add back %+v", back)
+	}
+	getJSON(t, ts.URL+"/api/vacancies?view=selected", &feed)
+	if len(feed.Vacancies) != 1 || feed.Vacancies[0].ID != auto.Vacancy.ID {
+		t.Fatalf("selected after add back %+v", feed.Vacancies)
+	}
+
+	var status app.StatusJSON
+	getJSON(t, ts.URL+"/api/status", &status)
+	if status.Counts.Selected != 1 || status.Counts.Total != 2 {
+		t.Fatalf("counts %+v", status.Counts)
+	}
+}
+
+func postVacancy(t *testing.T, url string) app.VacancyJSON {
+	t.Helper()
+	res, err := http.Post(url, "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("%s %d", url, res.StatusCode)
+	}
+	var row app.VacancyJSON
+	if err := json.NewDecoder(res.Body).Decode(&row); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
 func TestSearchBusy(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
