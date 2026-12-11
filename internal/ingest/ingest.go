@@ -46,6 +46,8 @@ func Apply(ctx context.Context, st *store.Store, filters *filter.Filters, chatID
 			return stats, err
 		}
 		stats.Found++
+		// AutoSelect applies only when the row is new. A post removed from
+		// the selected view stays out: the store keeps a dismissal on that message.
 		outcome, err := st.InsertVacancy(ctx, store.Incoming{
 			MessageID:    hit.MessageID,
 			ChatID:       chatID,

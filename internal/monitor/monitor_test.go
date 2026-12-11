@@ -125,6 +125,53 @@ func TestRunFiltersDedupsAndCompletesCursor(t *testing.T) {
 	}
 }
 
+func TestNextSearchDoesNotRestoreDismissed(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	filters, err := filter.Compile([]string{"вакансия"}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devops := "#вакансия\nИщем DevOps-инженера."
+	now := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
+	fetch := func(context.Context, PageQuery) (Page, error) {
+		return Page{
+			Hits:     []ingest.Hit{{MessageID: 30, Unix: 300, Text: devops}},
+			RawCount: 1,
+		}, nil
+	}
+	// page_limit 1 truncates the head page, so the checkpoint stays behind
+	// this message and the next run sees it again.
+	if _, err := Run(ctx, st, filters, links.DefaultChatID, cursor.State{}, now, 48, 1, 1, fetch); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := st.List(ctx, store.ViewSelected, 10, 0)
+	if err != nil || len(selected) != 1 || selected[0].MessageID != 30 {
+		t.Fatalf("selected %+v %v", selected, err)
+	}
+	if _, err := st.Unselect(ctx, selected[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := st.LoadCursor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.MessageID != 0 {
+		t.Fatalf("checkpoint moved past the post: %+v", cur)
+	}
+	if _, err := Run(ctx, st, filters, links.DefaultChatID, cur, now.Add(time.Hour), 48, 1, 1, fetch); err != nil {
+		t.Fatal(err)
+	}
+	selected, err = st.List(ctx, store.ViewSelected, 10, 0)
+	if err != nil || len(selected) != 0 {
+		t.Fatalf("restored %+v %v", selected, err)
+	}
+	all, err := st.List(ctx, store.ViewAll, 10, 0)
+	if err != nil || len(all) != 1 || all[0].Selected || !all[0].Dismissed || all[0].Status != store.StatusNew || all[0].Text != devops {
+		t.Fatalf("saved %+v %v", all, err)
+	}
+}
+
 func openStore(t *testing.T) *store.Store {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "v.sqlite"))

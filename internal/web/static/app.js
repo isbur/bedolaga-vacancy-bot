@@ -51,6 +51,31 @@ function selectionMark(item) {
   return `<span class="badge">в отобранных · ${how}</span>`;
 }
 
+function feedActions(item) {
+  if (feedMode === "selected" && item.selected) {
+    return `<div class="row"><button type="button" data-unselect="${item.id}">Убрать из отобранных</button></div>`;
+  }
+  if (!item.selected) {
+    return `<div class="row"><button type="button" data-select="${item.id}">В отобранные</button></div>`;
+  }
+  return "";
+}
+
+function bindFeedButton(host, selector, datasetKey, action) {
+  host.querySelectorAll(selector).forEach((button) => {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/vacancies/${button.dataset[datasetKey]}/${action}`, { method: "POST" });
+        renderFeed();
+      } catch (error) {
+        showNotice(error.message);
+        button.disabled = false;
+      }
+    });
+  });
+}
+
 async function renderFeed() {
   app.innerHTML = `<div class="filters">
     <button type="button" data-mode="selected" class="${feedMode === "selected" ? "active" : ""}">Отобранные</button>
@@ -81,20 +106,10 @@ async function renderFeed() {
           ${selectionMark(item)}
           <p class="snippet">${esc(item.text.slice(0, 280))}</p>
         </a>
-        ${item.selected ? "" : `<div class="row"><button type="button" data-select="${item.id}">В отобранные</button></div>`}
+        ${feedActions(item)}
       </article>`).join("");
-    host.querySelectorAll("[data-select]").forEach((button) => {
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        try {
-          await api(`/api/vacancies/${button.dataset.select}/select`, { method: "POST" });
-          renderFeed();
-        } catch (error) {
-          showNotice(error.message);
-          button.disabled = false;
-        }
-      });
-    });
+    bindFeedButton(host, "[data-select]", "select", "select");
+    bindFeedButton(host, "[data-unselect]", "unselect", "unselect");
   } catch (error) {
     document.querySelector("#feed").textContent = error.message;
   }
@@ -108,7 +123,7 @@ async function renderDetail(id) {
       ? `<button id="mark" type="button">Прочитано</button>`
       : "";
     const pick = item.selected
-      ? `<span class="badge">Уже в отобранных</span>`
+      ? `<button id="unselect" type="button">Убрать из отобранных</button>`
       : `<button id="select" type="button">В отобранные</button>`;
     app.innerHTML = `
       <a class="meta" href="#/">← Лента</a>
@@ -133,6 +148,19 @@ async function renderDetail(id) {
         } catch (error) {
           showNotice(error.message);
           select.disabled = false;
+        }
+      });
+    }
+    const unselect = document.querySelector("#unselect");
+    if (unselect) {
+      unselect.addEventListener("click", async () => {
+        unselect.disabled = true;
+        try {
+          await api(`/api/vacancies/${id}/unselect`, { method: "POST" });
+          renderDetail(id);
+        } catch (error) {
+          showNotice(error.message);
+          unselect.disabled = false;
         }
       });
     }

@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS vacancies (
   last_seen_unix INTEGER NOT NULL,
   duplicate_of INTEGER REFERENCES vacancies(id),
   selected INTEGER NOT NULL DEFAULT 0,
-  selection_source TEXT NOT NULL DEFAULT ''
+  selection_source TEXT NOT NULL DEFAULT '',
+  dismissed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_vacancies_hash ON vacancies(content_hash);
 CREATE INDEX IF NOT EXISTS idx_vacancies_status_date ON vacancies(status, message_unix DESC);
@@ -54,7 +55,7 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 `
 
-const vacancyCols = `id, message_id, chat_id, content_hash, text, link, message_unix, matched_roles, status, first_seen_unix, last_seen_unix, duplicate_of, selected, selection_source`
+const vacancyCols = `id, message_id, chat_id, content_hash, text, link, message_unix, matched_roles, status, first_seen_unix, last_seen_unix, duplicate_of, selected, selection_source, dismissed`
 
 // Status values stored on a vacancy.
 const (
@@ -63,7 +64,8 @@ const (
 	StatusArchived = "archived"
 )
 
-// Views for the PWA. Selected is the automatic DevOps filter plus manual adds.
+// Views for the PWA. Selected is the automatic DevOps filter plus manual adds,
+// except posts the user removed. Removal sets dismissed and survives ingest.
 const (
 	ViewSelected = "selected"
 	ViewAll      = "all"
@@ -91,6 +93,10 @@ type Vacancy struct {
 	DuplicateOf     *int64
 	Selected        bool
 	SelectionSource string
+	// Dismissed is the user's veto of the selected view. It is independent of
+	// selected=0, which is also how a post that was never chosen is stored.
+	// InsertVacancy will not auto-select a dismissed row again. Select clears it.
+	Dismissed bool
 }
 
 // Incoming is a role-matched message ready to insert.
@@ -102,8 +108,9 @@ type Incoming struct {
 	MessageUnix  int64
 	MatchedRoles []string
 	Now          time.Time
-	// AutoSelect marks a non-duplicate role match for the selected view.
+	// AutoSelect marks a new non-duplicate role match for the selected view.
 	// Soft duplicates stay unselected so near-reposts do not crowd that view.
+	// A repeat of a message the user removed stays unselected: dismissed blocks it.
 	AutoSelect bool
 }
 
@@ -195,6 +202,18 @@ WHERE status IN ('new', 'read') AND selected = 0`); err != nil {
 		if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {
 			return err
 		}
+		version = 2
+	}
+	if version < 3 {
+		// dismissed records a manual removal. selected=0 alone also means
+		// "never chosen", so a later auto-select of the same message must
+		// consult this flag instead of putting the post back.
+		if err := addVacancyColumn(db, "dismissed", `INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 3`); err != nil {
+			return err
+		}
 	}
 	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_vacancies_selected_date ON vacancies(selected, message_unix DESC)`)
 	return err
@@ -214,8 +233,9 @@ func (s *Store) Close() error {
 }
 
 // InsertVacancy hard-dedups on message_id and soft-dedups on content hash.
-// A repeated message id only refreshes last_seen. A new id with a known hash
-// is stored with duplicate_of set and status archived, so the new feed stays clean.
+// A repeated message id only refreshes last_seen. AutoSelect is not applied
+// again: a dismissed row stays out of the selected view. A new id with a
+// known hash is stored with duplicate_of set and status archived.
 func (s *Store) InsertVacancy(ctx context.Context, in Incoming) (Outcome, error) {
 	if in.MessageID <= 0 {
 		return Outcome{}, fmt.Errorf("message_id must be positive")
@@ -243,14 +263,24 @@ func (s *Store) InsertVacancy(ctx context.Context, in Incoming) (Outcome, error)
 	existing, err := scanVacancy(tx.QueryRowContext(ctx,
 		`SELECT `+vacancyCols+` FROM vacancies WHERE message_id = ?`, in.MessageID))
 	if err == nil {
-		if _, err := tx.ExecContext(ctx, `UPDATE vacancies SET last_seen_unix = ? WHERE id = ?`, nowUnix, existing.ID); err != nil {
+		// Do not apply AutoSelect. If the user removed the post, force it to
+		// stay unselected even when this sighting is a role match.
+		if _, err := tx.ExecContext(ctx, `
+UPDATE vacancies
+SET last_seen_unix = ?,
+    selected = CASE WHEN dismissed = 1 THEN 0 ELSE selected END
+WHERE id = ?`, nowUnix, existing.ID); err != nil {
+			return Outcome{}, err
+		}
+		row, err := scanVacancy(tx.QueryRowContext(ctx,
+			`SELECT `+vacancyCols+` FROM vacancies WHERE id = ?`, existing.ID))
+		if err != nil {
 			return Outcome{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			return Outcome{}, err
 		}
-		existing.LastSeenUnix = nowUnix
-		return Outcome{Vacancy: existing, HardDuplicate: true}, nil
+		return Outcome{Vacancy: row, HardDuplicate: true}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Outcome{}, err
@@ -278,10 +308,10 @@ func (s *Store) InsertVacancy(ctx context.Context, in Incoming) (Outcome, error)
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO vacancies (
   message_id, chat_id, content_hash, text, link, message_unix, matched_roles,
-  status, first_seen_unix, last_seen_unix, duplicate_of, selected, selection_source
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  status, first_seen_unix, last_seen_unix, duplicate_of, selected, selection_source, dismissed
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.MessageID, in.ChatID, hash, in.Text, in.Link, in.MessageUnix, string(roles),
-		status, nowUnix, nowUnix, dup, selected, source)
+		status, nowUnix, nowUnix, dup, selected, source, 0)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -367,12 +397,12 @@ func (s *Store) MarkRead(ctx context.Context, id int64) (Vacancy, error) {
 	return s.Get(ctx, id)
 }
 
-// Select adds a saved post to the selected view. A post that is already
-// selected (automatically or by hand) is returned unchanged.
+// Select adds a saved post to the selected view and clears a previous removal.
+// A post that is already selected (automatically or by hand) is returned unchanged.
 func (s *Store) Select(ctx context.Context, id int64) (Vacancy, error) {
 	res, err := s.db.ExecContext(ctx, `
 UPDATE vacancies
-SET selected = 1, selection_source = ?
+SET selected = 1, selection_source = ?, dismissed = 0
 WHERE id = ? AND selected = 0`, SelectionManual, id)
 	if err != nil {
 		return Vacancy{}, err
@@ -389,6 +419,19 @@ WHERE id = ? AND selected = 0`, SelectionManual, id)
 		return Vacancy{}, ErrNotFound
 	}
 	return row, nil
+}
+
+// Unselect removes a post from the selected view without deleting it.
+// dismissed stays set so the next search cannot auto-select that message again.
+// Select clears the veto. A post that is already out of the view is unchanged.
+func (s *Store) Unselect(ctx context.Context, id int64) (Vacancy, error) {
+	if _, err := s.db.ExecContext(ctx, `
+UPDATE vacancies
+SET selected = 0, dismissed = 1, selection_source = ''
+WHERE id = ? AND selected = 1`, id); err != nil {
+		return Vacancy{}, err
+	}
+	return s.Get(ctx, id)
 }
 
 // Counts returns row counts by status.
@@ -587,14 +630,16 @@ func scanVacancy(row scanner) (Vacancy, error) {
 	var roles string
 	var dup sql.NullInt64
 	var selected int
+	var dismissed int
 	err := row.Scan(
 		&v.ID, &v.MessageID, &v.ChatID, &v.ContentHash, &v.Text, &v.Link, &v.MessageUnix,
-		&roles, &v.Status, &v.FirstSeenUnix, &v.LastSeenUnix, &dup, &selected, &v.SelectionSource,
+		&roles, &v.Status, &v.FirstSeenUnix, &v.LastSeenUnix, &dup, &selected, &v.SelectionSource, &dismissed,
 	)
 	if err != nil {
 		return Vacancy{}, err
 	}
 	v.Selected = selected != 0
+	v.Dismissed = dismissed != 0
 	if err := json.Unmarshal([]byte(roles), &v.MatchedRoles); err != nil {
 		return Vacancy{}, fmt.Errorf("matched_roles: %w", err)
 	}
